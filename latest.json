@@ -1,14 +1,14 @@
 {
   "version": "0.7.0",
   "notes": "请下载下方 assets 中的安装包进行安装。",
-  "pub_date": "2026-12-10T01:51:13.369Z",
+  "pub_date": "2026-12-10T02:04:12.513Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdkd5N3ZhZ1lnVTFKNXcyeEI5TFU4TzBxMklZVkEvc2tnbGFUZnUyamtETFg0OUV4MlFTMmV4UUZLK2ZMeHY5TXhtamxkdFBjYk5tWmVvVVdLbnZiczFrUlFhUWpTOVFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODY3NDY5CWZpbGU65a2X6YeM5YaZ5L2cXzAuNy4wX3g2NC1zZXR1cC5leGUKa2JMR04yaGpvYmZwczFEV2pJOEJ0azRldy9PL2RwZTF2WERTcDkzV2lpNGlVaStWUWowcklkL1BnOFdmcnhuN1Z1aitIY20xNjJTTENxQWlwWDNuQXc9PQo=",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdkd5N3ZhZ1lnVTJXdnY1aUtnME9iR1FSdnc4NEJkMXBwUUdhdFovY0ZjakhOYU1ScVV6SGVsbndZVHBab3duL1dyV2RGRndMR1ZUNWYvMUt4WGZCR0hENEU5Q1JOQ1FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODY4MjQ4CWZpbGU65a2X6YeM5YaZ5L2cXzAuNy4wX3g2NC1zZXR1cC5leGUKY3ZkRXRLRXhvZ2RBd2d3bnVzZnZXclRuK3dZOUZWcEFEaTk3Ym9uWUxJQ1cxWHpBanBmbExUQjRlODkySEQ5YXBMTnZISE5ibGJ0Z1diY1hRSnZiQUE9PQo=",
       "url": "https://gitee.com/PrincessBride/crafting-words/releases/download/v0.7.0/zili-writing_0.7.0_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdkd5N3ZhZ1lnVTFKNXcyeEI5TFU4TzBxMklZVkEvc2tnbGFUZnUyamtETFg0OUV4MlFTMmV4UUZLK2ZMeHY5TXhtamxkdFBjYk5tWmVvVVdLbnZiczFrUlFhUWpTOVFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODY3NDY5CWZpbGU65a2X6YeM5YaZ5L2cXzAuNy4wX3g2NC1zZXR1cC5leGUKa2JMR04yaGpvYmZwczFEV2pJOEJ0azRldy9PL2RwZTF2WERTcDkzV2lpNGlVaStWUWowcklkL1BnOFdmcnhuN1Z1aitIY20xNjJTTENxQWlwWDNuQXc9PQo=",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdkd5N3ZhZ1lnVTJXdnY1aUtnME9iR1FSdnc4NEJkMXBwUUdhdFovY0ZjakhOYU1ScVV6SGVsbndZVHBab3duL1dyV2RGRndMR1ZUNWYvMUt4WGZCR0hENEU5Q1JOQ1FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2ODY4MjQ4CWZpbGU65a2X6YeM5YaZ5L2cXzAuNy4wX3g2NC1zZXR1cC5leGUKY3ZkRXRLRXhvZ2RBd2d3bnVzZnZXclRuK3dZOUZWcEFEaTk3Ym9uWUxJQ1cxWHpBanBmbExUQjRlODkySEQ5YXBMTnZISE5ibGJ0Z1diY1hRSnZiQUE9PQo=",
       "url": "https://gitee.com/PrincessBride/crafting-words/releases/download/v0.7.0/zili-writing_0.7.0_x64-setup.exe"
     }
   }
