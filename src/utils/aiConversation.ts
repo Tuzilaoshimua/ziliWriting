@@ -19,6 +19,7 @@ export type AgentDraftTaskMetadata = {
   targetChapterTitle?: string
   acceptedTargetChapterId?: string
   transaction?: AgentDraftTransaction
+  reviewIssueId?: string
 }
 
 export function agentDraftTask(candidate: DraftCandidate): AgentDraftTaskMetadata {

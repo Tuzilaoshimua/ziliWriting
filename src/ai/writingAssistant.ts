@@ -19,6 +19,8 @@ export type DraftTask = {
   pov?: string
   endingBeat?: string
   withhold?: string
+  /** 由审稿问题发起的改写，写入正文后回写问题的处理状态。 */
+  reviewIssueId?: string
 }
 
 function text(value: unknown, maximum = 2000) {

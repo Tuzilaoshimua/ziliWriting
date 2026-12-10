@@ -2,6 +2,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http'
 import { acquireBuiltinCredential, BUILTIN_API_KEY_SENTINEL } from './builtinService'
 import { BUILTIN_AGNES_ENDPOINTS, BUILTIN_AGNES_MODEL, isBuiltinAgnesProvider, type AiSettings } from './settings'
+import { buildWritingSkillPrompt } from './writingSkills'
 import { getAiUsageSummary, recordAiUsage } from '../data/aiUsageStorage'
 
 export type AiChatContentPart =
@@ -484,14 +485,41 @@ async function chatCompletionOnce(settings: AiSettings, apiKey: string, request:
   }
 }
 
-export async function chatCompletion(settings: AiSettings, apiKey: string, request: AiChatRequest): Promise<AiChatResult> {
-  const active = await routeForTask(settings, apiKey, request.metadata?.taskType)
+/**
+ * 把用户导入的写作技能追加到首个 system 消息末尾。
+ * 只对写作类任务生效；记忆提取、风格分析、结构化修复等任务不注入。
+ */
+function withWritingSkillConstraints(request: AiChatRequest): AiChatRequest {
+  const taskType = request.metadata?.taskType
+  if (!taskType) return request
+  let block = ''
   try {
-    return await chatCompletionOnce(active.settings, active.apiKey, request)
+    block = buildWritingSkillPrompt(taskType)
+  } catch {
+    return request
+  }
+  if (!block) return request
+  const systemIndex = request.messages.findIndex((message) => message.role === 'system')
+  if (systemIndex < 0) return { ...request, messages: [{ role: 'system', content: block }, ...request.messages] }
+  const messages = request.messages.map((message, index) => {
+    if (index !== systemIndex) return message
+    const content = typeof message.content === 'string'
+      ? `${message.content.trimEnd()}\n\n${block}`
+      : [...message.content, { type: 'text' as const, text: block }]
+    return { ...message, content }
+  })
+  return { ...request, messages }
+}
+
+export async function chatCompletion(settings: AiSettings, apiKey: string, request: AiChatRequest): Promise<AiChatResult> {
+  const prepared = withWritingSkillConstraints(request)
+  const active = await routeForTask(settings, apiKey, prepared.metadata?.taskType)
+  try {
+    return await chatCompletionOnce(active.settings, active.apiKey, prepared)
   } catch (error) {
-    if (!isModelUnavailableError(error) || request.signal?.aborted) throw error
-    const fallbackSettings = await fallbackSettingsForUnavailableModel(active.settings, active.apiKey, request.signal)
-    return chatCompletionOnce(fallbackSettings, active.apiKey, request)
+    if (!isModelUnavailableError(error) || prepared.signal?.aborted) throw error
+    const fallbackSettings = await fallbackSettingsForUnavailableModel(active.settings, active.apiKey, prepared.signal)
+    return chatCompletionOnce(fallbackSettings, active.apiKey, prepared)
   }
 }
 
@@ -633,25 +661,26 @@ export function clearStreamProgress(taskType: string, projectId?: string | null)
 
 export async function streamChatCompletion(settings: AiSettings, apiKey: string, request: AiChatRequest, onDelta: (text: string) => void): Promise<AiChatResult> {
   let receivedCharacters = 0
+  const prepared = withWritingSkillConstraints(request)
   const totalDeadline = Date.now() + settings.totalTimeoutSeconds * 1000
-  const active = await routeForTask(settings, apiKey, request.metadata?.taskType)
+  const active = await routeForTask(settings, apiKey, prepared.metadata?.taskType)
   const baseSettings = active.settings
-  emitStreamProgress(request, 0, true)
+  emitStreamProgress(prepared, 0, true)
   const run = async (activeSettings: AiSettings) => {
     let lastError: unknown
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let attemptReceived = 0
       try {
-        return await streamChatCompletionOnce(activeSettings, active.apiKey, request, (delta) => {
+        return await streamChatCompletionOnce(activeSettings, active.apiKey, prepared, (delta) => {
           attemptReceived += delta.length
           receivedCharacters += delta.length
-          emitStreamProgress(request, receivedCharacters, true)
+          emitStreamProgress(prepared, receivedCharacters, true)
           onDelta(delta)
         }, totalDeadline)
       } catch (error) {
         lastError = error
-        if (!retryableForSettings(activeSettings, error) || attemptReceived > 0 || attempt === 2 || request.signal?.aborted) throw error
-        await waitForRetry(450 * (2 ** attempt), request.signal)
+        if (!retryableForSettings(activeSettings, error) || attemptReceived > 0 || attempt === 2 || prepared.signal?.aborted) throw error
+        await waitForRetry(450 * (2 ** attempt), prepared.signal)
       }
     }
     throw lastError
@@ -660,12 +689,12 @@ export async function streamChatCompletion(settings: AiSettings, apiKey: string,
     try {
       return await run(baseSettings)
     } catch (error) {
-      if (!isModelUnavailableError(error) || request.signal?.aborted || receivedCharacters > 0) throw error
-      const fallbackSettings = await fallbackSettingsForUnavailableModel(baseSettings, active.apiKey, request.signal)
+      if (!isModelUnavailableError(error) || prepared.signal?.aborted || receivedCharacters > 0) throw error
+      const fallbackSettings = await fallbackSettingsForUnavailableModel(baseSettings, active.apiKey, prepared.signal)
       return run(fallbackSettings)
     }
   } finally {
-    emitStreamProgress(request, receivedCharacters, false)
+    emitStreamProgress(prepared, receivedCharacters, false)
   }
 }
 

@@ -16,7 +16,7 @@ import type { ImportedSection } from './data/documentFormats'
 import { deleteImageAsset, listImageAssets, readImageAsset, saveImageAsset, type ImageAsset } from './data/assetStorage'
 import { clearAttachmentScope, deleteAttachment, listAttachments, readAttachment, saveAttachment, updateAttachmentScope, type Attachment, type AttachmentScope } from './data/attachmentStorage'
 import { deleteReferenceText, listReferenceTexts, readReferenceText, saveReferenceText, type ReferenceText } from './data/referenceStorage'
-import { analyzePlainTextImport } from './data/plainTextImport'
+import { analyzePlainTextImport, splitPlainTextSections, type PlainTextSection } from './data/plainTextImport'
 import { fetchAiModels, setCustomTaskKeyResolver, testAiConnection } from './ai/client'
 import { loadAiDataPermissions, saveAiDataPermissions, type AiDataPermissions } from './ai/privacy'
 import { applyAutomaticMemoryArchival } from './ai/memoryPolicy'
@@ -52,10 +52,14 @@ import {
   testCharacterVoice,
 } from './ai/advancedAssistant'
 import { buildCharacterMemoryProfiles, buildProjectMemoryDigest, buildStoryThreads, detectMemoryConsistencyIssues } from './ai/memoryWorkspace'
+import { buildChapterCast, buildCharacterAppearances } from './ai/chapterCast'
+import { buildWorldBible, WORLD_CATEGORY_LABELS, WORLD_CATEGORY_ORDER, type WorldCategory, type WorldEntry } from './ai/worldBible'
 import { developCreativeBrief, diagnoseWritingSituation, generateOutlineLayer, OUTLINE_LEVEL_LABELS } from './ai/creativeAdvisor'
 import { analyzeOutlineCoverage, type OutlineCoverageReport } from './ai/outlineCoverage'
 import { COMPLIANCE_CATEGORY_LABELS, COMPLIANCE_SEVERITY_LABELS, loadComplianceWords, saveComplianceWords, scanCompliance, type ComplianceReport } from './ai/complianceCheck'
 import { DRAFT_MODE_LABELS, generateDraftCandidates, type DraftTask } from './ai/writingAssistant'
+import { activeWritingSkillsForTask } from './ai/writingSkills'
+import { runChapterPipeline, type ChapterBeat } from './ai/chapterPipeline'
 import { REVIEW_CATEGORY_LABELS, reviewProjectContinuity, reviewScopedContinuity, runAutomaticChecks, type ReviewPassage, type ReviewTextScope } from './ai/reviewAssistant'
 import {
   getChapterMemory,
@@ -89,12 +93,13 @@ import {
 import { listDraftCandidates, saveDraftCandidate, type DraftCandidate, type DraftMode } from './data/draftStorage'
 import { listReviewIssues, replaceReviewIssues, saveReviewIssue, type ReviewIssue, type ReviewStatus } from './data/reviewStorage'
 import { emptyStyleProfile, loadStyleProfile, saveStyleProfile, type StyleProfile } from './data/styleStorage'
-import { analyzeAuthorVoice, formatVoiceFingerprint } from './ai/antiAiStyle'
+import { analyzeAuthorVoice, formatAiStyleIssue, formatVoiceFingerprint, lintAiStyle } from './ai/antiAiStyle'
 import { learnFromAuthorEdit } from './ai/authorEditLearning'
 import { analyzeStyleProfile } from './ai/styleAssistant'
 import { clearAiUsageLogs, getAiUsageSummary, type AiUsageSummary } from './data/aiUsageStorage'
 import { WheelSelect } from './components/WheelSelect'
 import { AiTaskCenter } from './components/AiTaskCenter'
+import { WritingSkillsSettings } from './components/WritingSkillsSettings'
 import { GlobalSearchPanel } from './components/GlobalSearchPanel'
 import { RelationshipGraphView } from './components/RelationshipGraphView'
 import { CharacterTimelineView } from './components/CharacterTimelineView'
@@ -572,7 +577,7 @@ function chapterContainsCitation(chapter: Chapter, citation: ProjectAnswerCitati
 
 type UtilityPanelKind = 'assistant' | 'history' | 'trash' | 'assets' | 'attachments' | 'references' | 'naming' | 'search'
 type ClosingModalKind = 'library' | 'settings' | 'newProject' | 'reward'
-type SettingsCategory = 'appearance' | 'focus' | 'ai' | 'application'
+type SettingsCategory = 'appearance' | 'focus' | 'ai' | 'skills' | 'application'
 
 const chapterWordCountCache = new WeakMap<Chapter, number>()
 
@@ -931,11 +936,12 @@ function App() {
   const [assistantView, setAssistantView] = useState<'assistant' | 'memory' | 'qa' | 'advisor' | 'draft' | 'review' | 'tools' | 'naming'>('assistant')
   const [memoryBundle, setMemoryBundle] = useState<ChapterMemoryBundle>({ memory: null, candidates: [] })
   const [projectMemoryBundles, setProjectMemoryBundles] = useState<ChapterMemoryBundle[]>([])
-  const [memoryScope, setMemoryScope] = useState<'chapter' | 'project' | 'timeline' | 'characters' | 'threads' | 'digests' | 'consistency'>('chapter')
+  const [memoryScope, setMemoryScope] = useState<'chapter' | 'project' | 'timeline' | 'characters' | 'world' | 'threads' | 'digests' | 'consistency'>('chapter')
   const [memorySearch, setMemorySearch] = useState('')
   const [selectedCharacterProfileId, setSelectedCharacterProfileId] = useState<string | null>(null)
   const [characterDetailSection, setCharacterDetailSection] = useState<'profile' | 'state' | 'relationships' | 'timeline'>('profile')
   const [characterView, setCharacterView] = useState<'list' | 'graph' | 'timeline'>('list')
+  const [chapterCastOnly, setChapterCastOnly] = useState(false)
   const [relationshipScope, setRelationshipScope] = useState<RelationshipGraphScope>({ mode: 'untilChapter' })
   const [projectMemoryLoading, setProjectMemoryLoading] = useState(false)
   const [memoryFilter, setMemoryFilter] = useState<MemoryCandidateStatus>('candidate')
@@ -946,6 +952,34 @@ function App() {
   const [memoryBatchRangeOpen, setMemoryBatchRangeOpen] = useState(false)
   const [memoryBatchProgress, setMemoryBatchProgress] = useState('')
   const [manualMemoryDraft, setManualMemoryDraft] = useState<{ kind: MemoryCandidate['kind']; title: string; detail: string } | null>(null)
+  const [worldCategory, setWorldCategory] = useState<WorldCategory | 'all'>('all')
+  const [worldEditingKey, setWorldEditingKey] = useState<string | null>(null)
+  const [worldEditDraft, setWorldEditDraft] = useState<{ title: string; detail: string } | null>(null)
+  const [worldDraft, setWorldDraft] = useState<{ title: string; category: WorldCategory; detail: string } | null>(null)
+  const [worldMessage, setWorldMessage] = useState('')
+  const [relationshipDraft, setRelationshipDraft] = useState<{ counterpartProfileId: string; title: string; detail: string } | null>(null)
+  const [relationshipEditingId, setRelationshipEditingId] = useState<string | null>(null)
+  const [relationshipEditDraft, setRelationshipEditDraft] = useState<{ title: string; detail: string } | null>(null)
+  const [relationshipMessage, setRelationshipMessage] = useState('')
+  const [coldStartOpen, setColdStartOpen] = useState(false)
+  const [coldStartStep, setColdStartStep] = useState<1 | 2 | 3 | 4>(1)
+  const [coldStartText, setColdStartText] = useState('')
+  const [coldStartSourceTitle, setColdStartSourceTitle] = useState('')
+  const [coldStartSections, setColdStartSections] = useState<PlainTextSection[]>([])
+  const [coldStartMode, setColdStartMode] = useState<'explicit' | 'title-only' | 'single'>('explicit')
+  const [coldStartBusy, setColdStartBusy] = useState(false)
+  const [coldStartProgress, setColdStartProgress] = useState('')
+  const [coldStartCandidates, setColdStartCandidates] = useState<MemoryCandidate[]>([])
+  const [coldStartSelected, setColdStartSelected] = useState<Record<string, boolean>>({})
+  const [coldStartMessage, setColdStartMessage] = useState('')
+  const [coldStartReport, setColdStartReport] = useState<{ chapters: number; confirmed: number; characters: number; relationships: number; world: number; threads: number } | null>(null)
+  const coldStartInput = useRef<HTMLInputElement | null>(null)
+  const [pipelineBusy, setPipelineBusy] = useState(false)
+  const [pipelineMessage, setPipelineMessage] = useState('')
+  const [pipelineBeats, setPipelineBeats] = useState<ChapterBeat[]>([])
+  const [pipelineBeatCount, setPipelineBeatCount] = useState(4)
+  const [pipelineTargetWords, setPipelineTargetWords] = useState(1600)
+  const pipelineController = useRef<AbortController | null>(null)
   const [memoryThreadLifecycle, setMemoryThreadLifecycle] = useState<'all' | MemoryCandidateMetadata['lifecycle']>('all')
   const [memoryDigestPages, setMemoryDigestPages] = useState<Record<string, number>>({})
   const [memoryLoading, setMemoryLoading] = useState(false)
@@ -1015,7 +1049,8 @@ function App() {
   const [draftMessage, setDraftMessage] = useState('')
   const [acceptingDraftId, setAcceptingDraftId] = useState<string | null>(null)
   const [reviewIssues, setReviewIssues] = useState<ReviewIssue[]>([])
-  const [pendingReviewRewrite, setPendingReviewRewrite] = useState<{ chapterId: string; nodeId: string; suggestion: string; detail: string } | null>(null)
+  const [pendingReviewRewrite, setPendingReviewRewrite] = useState<{ issueId: string; chapterId: string; nodeId: string; suggestion: string; detail: string } | null>(null)
+  const [draftReviewIssueId, setDraftReviewIssueId] = useState<string | null>(null)
   const [pendingDraftGenerate, setPendingDraftGenerate] = useState(false)
   const [reviewStatusFilter, setReviewStatusFilter] = useState<ReviewStatus>('open')
   const [reviewScope, setReviewScope] = useState<ReviewTextScope | 'project'>('chapter')
@@ -1070,6 +1105,11 @@ function App() {
   const [projectNameTargetId, setProjectNameTargetId] = useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>('appearance')
+  // 写作技能保存在 localStorage，面板关闭后刷新一次计数，避免每次输入都读存储。
+  const [writingSkillCount, setWritingSkillCount] = useState(0)
+  useEffect(() => {
+    setWritingSkillCount(activeWritingSkillsForTask('draft_continue').length)
+  }, [settingsOpen, settingsCategory, assistantOpen, assistantView])
   const [rewardOpen, setRewardOpen] = useState(false)
   const [closingModal, setClosingModal] = useState<ClosingModalKind | null>(null)
   const [exportOpen, setExportOpen] = useState(false)
@@ -1997,6 +2037,469 @@ function App() {
     setMemoryMessage('已添加一条作者设定候选，请核对后确认')
   }
 
+  const saveWorldEntryEdit = async (entry: WorldEntry) => {
+    if (!worldEditDraft) return
+    const title = worldEditDraft.title.trim()
+    const detail = worldEditDraft.detail.trim()
+    if (!title || !detail) {
+      setWorldMessage('名称和内容都不能为空')
+      return
+    }
+    const updated = { ...entry.candidate, title, detail, updatedAt: Date.now() }
+    try {
+      await updateMemoryCandidate(updated)
+      setProjectMemoryBundles((current) => current.map((bundle) => ({
+        ...bundle,
+        candidates: bundle.candidates.map((item) => item.id === updated.id ? updated : item),
+      })))
+      setWorldEditingKey(null)
+      setWorldEditDraft(null)
+      setWorldMessage('设定已更新')
+    } catch (error) {
+      setWorldMessage(error instanceof Error ? error.message : '保存设定失败')
+    }
+  }
+
+  const addWorldEntry = async () => {
+    if (!worldDraft?.title.trim() || !worldDraft.detail.trim()) {
+      setWorldMessage('请填写名称和内容')
+      return
+    }
+    const now = Date.now()
+    const base: MemoryCandidate = {
+      id: crypto.randomUUID(),
+      projectId: project.id,
+      chapterId: activeChapter.id,
+      kind: worldDraft.category,
+      title: worldDraft.title.trim(),
+      detail: worldDraft.detail.trim(),
+      status: 'confirmed',
+      confidence: 1,
+      evidenceNodeId: `author-manual:${crypto.randomUUID()}`,
+      evidenceQuote: '作者手动添加',
+      metadata: {
+        ...defaultMemoryMetadata(activeChapter.id),
+        archivalSource: 'author',
+        sourceRevisionNumber: 0,
+      },
+      createdAt: now,
+      updatedAt: now,
+    }
+    try {
+      const [candidate] = await reconcileMemoryEntities(project, [base])
+      await saveMemoryCandidates([candidate])
+      setProjectMemoryBundles(await getProjectMemory(project.id))
+      setWorldDraft(null)
+      setWorldMessage('已添加到世界观设定')
+    } catch (error) {
+      setWorldMessage(error instanceof Error ? error.message : '添加设定失败')
+    }
+  }
+
+  const removeWorldEntry = async (entry: WorldEntry) => {
+    const updated = { ...entry.candidate, status: 'rejected' as const, updatedAt: Date.now() }
+    try {
+      await updateMemoryCandidate(updated)
+      setProjectMemoryBundles((current) => current.map((bundle) => ({
+        ...bundle,
+        candidates: bundle.candidates.map((item) => item.id === updated.id ? updated : item),
+      })))
+      setWorldMessage('设定已移除')
+    } catch (error) {
+      setWorldMessage(error instanceof Error ? error.message : '移除设定失败')
+    }
+  }
+
+  const addCharacterRelationship = async () => {
+    if (!relationshipDraft) return
+    const me = selectedCharacterProfile
+    const other = allCharacterMemoryProfiles.find((profile) => profile.id === relationshipDraft.counterpartProfileId)
+    if (!me || !other) {
+      setRelationshipMessage('请选择关系双方的人物')
+      return
+    }
+    if (!relationshipDraft.title.trim() || !relationshipDraft.detail.trim()) {
+      setRelationshipMessage('请填写关系名称和说明')
+      return
+    }
+    const now = Date.now()
+    const base: MemoryCandidate = {
+      id: crypto.randomUUID(),
+      projectId: project.id,
+      chapterId: activeChapter.id,
+      kind: 'relationship',
+      title: relationshipDraft.title.trim(),
+      detail: relationshipDraft.detail.trim(),
+      status: 'confirmed',
+      confidence: 1,
+      evidenceNodeId: `author-manual:${crypto.randomUUID()}`,
+      evidenceQuote: '作者手动添加',
+      metadata: {
+        ...defaultMemoryMetadata(activeChapter.id),
+        archivalSource: 'author',
+        sourceRevisionNumber: 0,
+        subject: me.name,
+        participants: `${me.name}、${other.name}`,
+      },
+      createdAt: now,
+      updatedAt: now,
+    }
+    try {
+      const [candidate] = await reconcileMemoryEntities(project, [base])
+      await saveMemoryCandidates([candidate])
+      setProjectMemoryBundles(await getProjectMemory(project.id))
+      setRelationshipDraft(null)
+      setRelationshipMessage('关系已添加')
+    } catch (error) {
+      setRelationshipMessage(error instanceof Error ? error.message : '添加关系失败')
+    }
+  }
+
+  const saveCharacterRelationship = async (candidate: MemoryCandidate) => {
+    if (!relationshipEditDraft) return
+    const title = relationshipEditDraft.title.trim()
+    const detail = relationshipEditDraft.detail.trim()
+    if (!title || !detail) {
+      setRelationshipMessage('关系名称和说明都不能为空')
+      return
+    }
+    const updated = { ...candidate, title, detail, updatedAt: Date.now() }
+    try {
+      await updateMemoryCandidate(updated)
+      setProjectMemoryBundles((current) => current.map((bundle) => ({
+        ...bundle,
+        candidates: bundle.candidates.map((item) => item.id === updated.id ? updated : item),
+      })))
+      setRelationshipEditingId(null)
+      setRelationshipEditDraft(null)
+      setRelationshipMessage('关系已更新')
+    } catch (error) {
+      setRelationshipMessage(error instanceof Error ? error.message : '保存关系失败')
+    }
+  }
+
+  const removeCharacterRelationship = async (candidate: MemoryCandidate) => {
+    const updated = { ...candidate, status: 'rejected' as const, updatedAt: Date.now() }
+    try {
+      await updateMemoryCandidate(updated)
+      setProjectMemoryBundles((current) => current.map((bundle) => ({
+        ...bundle,
+        candidates: bundle.candidates.map((item) => item.id === updated.id ? updated : item),
+      })))
+      setRelationshipMessage('关系已移除')
+    } catch (error) {
+      setRelationshipMessage(error instanceof Error ? error.message : '移除关系失败')
+    }
+  }
+
+  const resetColdStart = () => {
+    setColdStartStep(1)
+    setColdStartText('')
+    setColdStartSections([])
+    setColdStartMode('explicit')
+    setColdStartBusy(false)
+    setColdStartProgress('')
+    setColdStartCandidates([])
+    setColdStartSelected({})
+    setColdStartMessage('')
+    setColdStartReport(null)
+  }
+
+  const openColdStart = () => {
+    resetColdStart()
+    setColdStartSourceTitle(project.title)
+    setColdStartOpen(true)
+  }
+
+  const coldStartPreviewSections = (mode: 'explicit' | 'title-only' | 'single') => {
+    const text = coldStartText.trim()
+    if (!text) {
+      setColdStartMessage('请先粘贴正文，或选择 txt / md 文件')
+      setColdStartSections([])
+      return
+    }
+    const analysis = analyzePlainTextImport(text)
+    const recommended: 'explicit' | 'title-only' | 'single' = analysis.explicitHeadings.length > 0
+      ? 'explicit'
+      : analysis.titleOnlyHeadings.length > 0 ? 'title-only' : 'single'
+    const nextMode = mode === 'explicit' && recommended !== 'explicit' ? recommended : mode
+    const sections = splitPlainTextSections(text, coldStartSourceTitle.trim() || project.title, nextMode)
+    setColdStartMode(nextMode)
+    setColdStartSections(sections)
+    setColdStartMessage(sections.length > 1
+      ? `识别到 ${sections.length} 个章节，确认无误后导入`
+      : '没有识别到章节标题，将作为 1 章导入；可改用「按空行/标题拆分」重试')
+  }
+
+  const coldStartReadFile = async (file: File | null) => {
+    if (!file) return
+    try {
+      const text = await file.text()
+      setColdStartText(text)
+      setColdStartSourceTitle(file.name.replace(/\.(txt|md)$/i, '') || project.title)
+      setColdStartSections([])
+      setColdStartMessage(`已读取「${file.name}」（${text.length.toLocaleString()} 字符），下一步预览章节拆分`)
+    } catch (error) {
+      setColdStartMessage(error instanceof Error ? error.message : '读取文件失败')
+    }
+  }
+
+  const coldStartImportSections = async () => {
+    if (!coldStartSections.length) {
+      setColdStartMessage('请先预览并确认章节拆分')
+      return
+    }
+    setColdStartBusy(true)
+    setColdStartProgress('正在导入章节…')
+    setColdStartMessage('')
+    try {
+      const chapters: Chapter[] = coldStartSections.map((section) => {
+        const html = section.lines
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => `<p>${escapeHtml(line)}</p>`)
+          .join('')
+        return {
+          id: crypto.randomUUID(),
+          volumeId: project.volumes[0]?.id ?? activeChapter.volumeId,
+          title: section.title.trim() || coldStartSourceTitle.trim() || '未命名章节',
+          ...createChapterDocument(html),
+          updatedAt: Date.now(),
+        }
+      })
+      const scenes = createScenesForChapters(chapters)
+      const nextProject: ProjectState = {
+        ...project,
+        chapters: [...project.chapters, ...chapters],
+        scenes: [...project.scenes, ...scenes],
+        activeChapterId: chapters[0].id,
+        activeSceneId: scenes[0].id,
+      }
+      setProject(nextProject)
+      await saveProject(nextProject)
+      setColdStartSections([])
+      setColdStartText('')
+      setColdStartStep(2)
+      setColdStartMessage(`已导入 ${chapters.length} 章，下一步批量抽取人物、关系与设定`)
+    } catch (error) {
+      setColdStartMessage(error instanceof Error ? error.message : '导入章节失败')
+    } finally {
+      setColdStartBusy(false)
+      setColdStartProgress('')
+    }
+  }
+
+  const coldStartRunAnalysis = async () => {
+    if (coldStartBusy) return
+    if (!aiApiKey.trim() || !aiSettings.baseUrl.trim() || !aiSettings.model.trim()) {
+      setColdStartMessage('请先在设置里配置 AI 服务')
+      return
+    }
+    if (!aiDataPermissions.currentChapter || !aiDataPermissions.otherChapters) {
+      setColdStartMessage('批量抽取需要允许 AI 读取章节正文')
+      return
+    }
+    const chapters = project.chapters.filter((chapter) => chapter.plainText.trim())
+    if (!chapters.length) {
+      setColdStartMessage('当前作品还没有可分析的正文')
+      return
+    }
+    const controller = new AbortController()
+    memoryAnalysisController.current = controller
+    setColdStartBusy(true)
+    setColdStartProgress(`准备分析 ${chapters.length} 章`)
+    setColdStartMessage('')
+    try {
+      const result = await analyzeMemoryChapterSet(chapters, controller.signal, (detail) => setColdStartProgress(detail))
+      const bundles = await getProjectMemory(project.id)
+      setProjectMemoryBundles(bundles)
+      const candidates = bundles.flatMap((bundle) => bundle.candidates).filter((candidate) => candidate.status === 'candidate')
+      setColdStartCandidates(candidates)
+      const selected: Record<string, boolean> = {}
+      for (const candidate of candidates) selected[candidate.id] = candidate.confidence >= 0.6
+      setColdStartSelected(selected)
+      setColdStartMessage(`已分析 ${result.analyzedCount} 章，得到 ${candidates.length} 条待确认资料${result.failures.length ? `；${result.failures.length} 章失败` : ''}`)
+      setColdStartStep(3)
+    } catch (error) {
+      setColdStartMessage(error instanceof Error ? error.message : '批量抽取失败')
+    } finally {
+      if (memoryAnalysisController.current === controller) memoryAnalysisController.current = null
+      setColdStartBusy(false)
+      setColdStartProgress('')
+    }
+  }
+
+  const coldStartBuildReport = async () => {
+    const bundles = await getProjectMemory(project.id)
+    setProjectMemoryBundles(bundles)
+    const allCandidates = bundles.flatMap((bundle) => bundle.candidates)
+    const profiles = buildCharacterMemoryProfiles(project, bundles)
+    const world = buildWorldBible(allCandidates, worldChapterOrder)
+    setColdStartReport({
+      chapters: project.chapters.length,
+      confirmed: allCandidates.filter((candidate) => candidate.status === 'confirmed').length,
+      characters: profiles.length,
+      relationships: allCandidates.filter((candidate) => candidate.kind === 'relationship' && candidate.status === 'confirmed').length,
+      world: world.length,
+      threads: buildStoryThreads(project, bundles).length,
+    })
+    setColdStartCandidates([])
+    setColdStartSelected({})
+    setColdStartStep(4)
+  }
+
+  const coldStartApplyDecisions = async (status: 'confirmed' | 'rejected') => {
+    const ids = Object.entries(coldStartSelected).filter(([, checked]) => checked).map(([id]) => id)
+    const targets = coldStartCandidates.filter((candidate) => ids.includes(candidate.id))
+    if (!targets.length) {
+      setColdStartMessage(status === 'confirmed' ? '还没有勾选要确认的资料' : '还没有勾选要否决的资料')
+      return
+    }
+    setColdStartBusy(true)
+    setColdStartProgress(`正在${status === 'confirmed' ? '确认' : '否决'} ${targets.length} 条资料…`)
+    try {
+      const now = Date.now()
+      for (const target of targets) {
+        await updateMemoryCandidate({
+          ...target,
+          status,
+          metadata: status === 'confirmed' ? { ...target.metadata, archivalSource: 'author' as const } : target.metadata,
+          updatedAt: now,
+        })
+      }
+      const bundles = await getProjectMemory(project.id)
+      setProjectMemoryBundles(bundles)
+      const remaining = bundles.flatMap((bundle) => bundle.candidates).filter((candidate) => candidate.status === 'candidate')
+      setColdStartCandidates(remaining)
+      const selected: Record<string, boolean> = {}
+      for (const candidate of remaining) selected[candidate.id] = candidate.confidence >= 0.6
+      setColdStartSelected(selected)
+      if (remaining.length === 0) {
+        await coldStartBuildReport()
+      } else {
+        setColdStartMessage(`还有 ${remaining.length} 条待确认资料`)
+      }
+    } catch (error) {
+      setColdStartMessage(error instanceof Error ? error.message : '保存资料状态失败')
+    } finally {
+      setColdStartBusy(false)
+      setColdStartProgress('')
+    }
+  }
+
+  const runChapterDraftPipeline = async () => {
+    if (pipelineBusy) {
+      pipelineController.current?.abort()
+      return
+    }
+    if (!aiApiKey.trim() || !aiSettings.baseUrl.trim() || !aiSettings.model.trim()) {
+      setPipelineMessage('请先完成 AI 服务配置')
+      return
+    }
+    if (!aiDataPermissions.currentChapter) {
+      setPipelineMessage('当前作品禁止向 AI 发送章节正文')
+      return
+    }
+    if (!editor) {
+      setPipelineMessage('编辑器尚未准备好，请稍后再试')
+      return
+    }
+    const controller = new AbortController()
+    pipelineController.current = controller
+    setPipelineBusy(true)
+    setPipelineBeats([])
+    setPipelineMessage('正在准备上下文…')
+    const taskId = beginAiTask('draft', '整章初稿流水线', activeChapter.title)
+    try {
+      const [workspace, memories, styleProfile] = await Promise.all([
+        loadCreativeWorkspace(project.id),
+        getProjectMemory(project.id),
+        loadStyleProfile(project.id),
+      ])
+      const linkedNodeIds = new Set(outlineLinks.filter((link) => link.chapterId === activeChapter.id).map((link) => link.nodeId))
+      const outlineNodes = workspace.outline.filter((node) => (
+        linkedNodeIds.has(node.id)
+        || (node.parentId ? linkedNodeIds.has(node.parentId) : false)
+        || node.level === 'chapter'
+      ))
+      const permittedCandidates = permittedMemories(memories).flatMap((bundle) => bundle.candidates)
+      const memoryLines = permittedCandidates.map((candidate) => `${MEMORY_KIND_LABELS[candidate.kind]}｜${candidate.title}：${candidate.detail}`)
+      const result = await runChapterPipeline(aiSettings, aiApiKey, {
+        project,
+        chapter: activeChapter,
+        brief: aiDataPermissions.creativePlanning ? workspace.brief : emptyCreativeBrief(project.id),
+        outlineNodes: aiDataPermissions.creativePlanning ? outlineNodes : [],
+        memoryLines,
+        beatCount: pipelineBeatCount,
+        targetWords: pipelineTargetWords,
+        styleInstruction: draftStyleInstruction,
+        bannedPhrases: styleProfile.bannedPhrases ?? [],
+        bannedPatterns: styleProfile.bannedPatterns ?? [],
+        signal: controller.signal,
+        onProgress: (message) => {
+          setPipelineMessage(message)
+          updateAiTask(taskId, { detail: message })
+        },
+      })
+      if (pipelineController.current !== controller) return
+      const now = Date.now()
+      const wordCount = result.text.replace(/\s/g, '').length
+      const styleWarnings = lintAiStyle(result.text, styleProfile).map(formatAiStyleIssue)
+      const anchor = editor.state.doc.content.size
+      const task: DraftTask = {
+        mode: 'continue',
+        targetLength: wordCount,
+        mustInclude: draftMustInclude,
+        mustAvoid: draftMustAvoid,
+        noNewFacts: draftNoNewFacts,
+        styleInstruction: draftStyleInstruction,
+        selectedText: '',
+        pov: draftPov,
+        endingBeat: draftEndingBeat,
+        withhold: draftWithhold,
+      }
+      const candidate: DraftCandidate = {
+        id: crypto.randomUUID(),
+        projectId: project.id,
+        chapterId: activeChapter.id,
+        mode: 'continue',
+        title: `整章初稿 · ${activeChapter.title}`,
+        text: result.text,
+        status: 'candidate',
+        anchorFrom: anchor,
+        anchorTo: anchor,
+        sourceText: '',
+        taskJson: JSON.stringify({ ...task, pipeline: { beats: result.beats.map((beat) => beat.title) } }),
+        validation: {
+          newFacts: [],
+          usedContext: permittedCandidates.slice(0, 8).map((candidateItem) => candidateItem.title),
+          conflicts: [],
+          goalCoverage: result.beats.map((beat) => `${beat.title}：${beat.goal}`).join('；'),
+          styleNotes: ['整章流水线生成：已做本地文风自检，建议再跑一次审稿确认连续性'],
+          overlapWarnings: [],
+          styleWarnings,
+        },
+        createdAt: now,
+        updatedAt: now,
+      }
+      await saveDraftCandidate(candidate)
+      setDraftCandidates((current) => [candidate, ...current])
+      setPreviewDraftId(candidate.id)
+      setPipelineBeats(result.beats)
+      setPipelineMessage(`已生成 ${result.beats.length} 场，共 ${wordCount} 字；在下方候选卡片里预览并决定是否写入正文`)
+      finishAiTask(taskId, 'completed', `整章初稿 ${wordCount} 字，${result.beats.length} 场`)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '整章流水线失败'
+      setPipelineMessage(detail)
+      finishAiTask(taskId, controller.signal.aborted ? 'cancelled' : 'failed', detail)
+    } finally {
+      if (pipelineController.current === controller) {
+        pipelineController.current = null
+        setPipelineBusy(false)
+      }
+    }
+  }
+
   const decideAgentMemoryCandidate = async (message: AiConversationMessage, candidate: MemoryCandidate, status: 'confirmed' | 'rejected') => {
     const updated = { ...candidate, status, updatedAt: Date.now() }
     await updateMemoryCandidate(updated)
@@ -2119,7 +2622,7 @@ function App() {
     setMemoryMessage(`已合并为“${target.title}”，共保留 ${affected.length} 条资料证据`)
   }
 
-  const loadProjectMemoryIndex = async (scope: 'project' | 'timeline' | 'characters' | 'threads' | 'digests' | 'consistency' = 'project') => {
+  const loadProjectMemoryIndex = async (scope: 'project' | 'timeline' | 'characters' | 'world' | 'threads' | 'digests' | 'consistency' = 'project') => {
     setMemoryScope(scope)
     setProjectMemoryLoading(true)
     setMemoryMessage('')
@@ -3188,6 +3691,7 @@ function App() {
         updatedAt,
       }
       await saveDraftCandidate(updated)
+      await resolveLinkedReviewIssue(updated)
       return updated
     }
     if (!editor) return null
@@ -3212,6 +3716,7 @@ function App() {
       updatedAt,
     }
     await saveDraftCandidate(updated)
+    await resolveLinkedReviewIssue(updated)
     return updated
   }
 
@@ -4026,6 +4531,7 @@ function App() {
         pov: draftPov,
         endingBeat: draftEndingBeat,
         withhold: draftWithhold,
+        reviewIssueId: draftReviewIssueId ?? undefined,
       }
       const candidates = await generateDraftCandidates(
         aiSettings,
@@ -4046,6 +4552,7 @@ function App() {
       for (const candidate of candidates) await saveDraftCandidate(candidate)
       setDraftCandidates((current) => [...candidates, ...current])
       setPreviewDraftId(candidates[0]?.id ?? null)
+      setDraftReviewIssueId(null)
       setDraftMessage(candidates.length > 0 ? `已生成 ${candidates.length} 个候选方案，请预览后确认是否插入正文` : 'AI 没有返回有效候选文本')
       finishAiTask(taskId, candidates.length > 0 ? 'completed' : 'failed', candidates.length > 0 ? `已生成 ${candidates.length} 个待确认候选，等待确认插入正文` : 'AI 没有返回有效候选文本')
     } catch (error) {
@@ -4164,6 +4671,7 @@ function App() {
         for (const sibling of rejectedSiblings) await saveDraftCandidate(sibling)
         await syncAgentDraftTurn([updated, ...rejectedSiblings], 'complete', existingTarget ? `已验证写入章节“${existingTarget.title}”，可撤销` : `已验证创建章节“${targetTitle}”，可撤销`)
         reportDraftAction(existingTarget ? `已恢复章节“${existingTarget.title}”的完整候选内容` : `已新建章节“${targetTitle}”并写入候选稿`)
+        await resolveLinkedReviewIssue(updated)
       } catch (error) {
         const message = error instanceof Error ? error.message : '新章节写入失败'
         reportDraftAction(message)
@@ -4229,6 +4737,7 @@ function App() {
       for (const sibling of rejectedSiblings) await saveDraftCandidate(sibling)
       await syncAgentDraftTurn([updated, ...rejectedSiblings], 'complete', `已验证写入“${activeChapter.title}”，可撤销`)
       reportDraftAction(reapply ? '候选稿已重新写入当前光标或选区' : '候选稿已写入正文；可通过撤销、版本历史或“重新写入”恢复')
+      await resolveLinkedReviewIssue(updated)
     } catch (error) {
       const detail = error instanceof Error ? error.message : '未知错误'
       const message = inserted
@@ -4484,12 +4993,22 @@ function App() {
       return
     }
     setPendingReviewRewrite({
+      issueId: issue.id,
       chapterId: evidence.chapterId,
       nodeId: evidence.nodeId,
       suggestion: issue.suggestion || '',
       detail: issue.detail,
     })
     if (evidence.chapterId !== activeChapter.id) await openChapter(evidence.chapterId)
+  }
+
+  // 由审稿问题发起的改写写入正文后，把对应问题标记为已处理，形成“审稿 → 修稿”闭环。
+  async function resolveLinkedReviewIssue(candidate: DraftCandidate) {
+    const issueId = agentDraftTask(candidate).reviewIssueId
+    if (!issueId) return
+    const issue = reviewIssues.find((item) => item.id === issueId)
+    if (!issue || issue.status === 'resolved') return
+    await updateReviewIssueStatus(issue, 'resolved')
   }
 
   const reviewIssueIsStale = (issue: ReviewIssue) => {
@@ -4885,6 +5404,7 @@ function App() {
       return
     }
     editor.chain().focus().setTextSelection(range).run()
+    setDraftReviewIssueId(pendingReviewRewrite.issueId)
     const selectedText = editor.state.doc.textBetween(range.from, range.to, '\n', '\n')
     void openDraftAssistant()
     setDraftMode('rewrite')
@@ -5925,7 +6445,33 @@ function App() {
   const allCharacterMemoryProfiles = useMemo(() => buildCharacterMemoryProfiles(project, liveProjectMemoryBundles), [liveProjectMemoryBundles, project])
   const characterMemoryProfiles = useMemo(() => allCharacterMemoryProfiles
     .filter((profile) => `${profile.name} ${profile.aliases.join(' ')} ${profile.facts.map((fact) => `${fact.category} ${fact.value}`).join(' ')} ${profile.states.map((state) => `${state.aspect} ${state.value}`).join(' ')} ${profile.relationships.map((relationship) => `${relationship.title} ${relationship.counterparts.join(' ')} ${relationship.value}`).join(' ')} ${profile.timeline.map((state) => `${state.aspect} ${state.previousValue} ${state.value}`).join(' ')}`.toLowerCase().includes(memorySearch.trim().toLowerCase())), [allCharacterMemoryProfiles, memorySearch])
-  const selectedCharacterProfile = characterMemoryProfiles.find((profile) => profile.id === selectedCharacterProfileId) ?? characterMemoryProfiles[0] ?? null
+  const chapterCast = useMemo(() => buildChapterCast(allCharacterMemoryProfiles, activeChapter.id), [activeChapter.id, allCharacterMemoryProfiles])
+  const chapterCastIds = useMemo(() => new Set(chapterCast.map((member) => member.id)), [chapterCast])
+  const visibleCharacterProfiles = useMemo(() => (
+    chapterCastOnly ? characterMemoryProfiles.filter((profile) => chapterCastIds.has(profile.id)) : characterMemoryProfiles
+  ), [chapterCastIds, chapterCastOnly, characterMemoryProfiles])
+  const selectedCharacterProfile = visibleCharacterProfiles.find((profile) => profile.id === selectedCharacterProfileId) ?? visibleCharacterProfiles[0] ?? null
+  const selectedCharacterAppearances = useMemo(() => (
+    selectedCharacterProfile ? buildCharacterAppearances(selectedCharacterProfile, project.chapters) : []
+  ), [project.chapters, selectedCharacterProfile])
+
+  const worldChapterOrder = useMemo(() => new Map(project.chapters.map((chapter, index) => [chapter.id, index])), [project.chapters])
+  const worldEntries = useMemo(() => {
+    const keyword = memorySearch.trim().toLowerCase()
+    return buildWorldBible(liveProjectMemoryBundles.flatMap((bundle) => bundle.candidates), worldChapterOrder)
+      .filter((entry) => worldCategory === 'all' || entry.category === worldCategory)
+      .filter((entry) => !keyword || `${entry.title} ${entry.detail} ${WORLD_CATEGORY_LABELS[entry.category]}`.toLowerCase().includes(keyword))
+  }, [liveProjectMemoryBundles, memorySearch, worldCategory, worldChapterOrder])
+  const worldCategoryCounts = useMemo(() => {
+    const all = buildWorldBible(liveProjectMemoryBundles.flatMap((bundle) => bundle.candidates), worldChapterOrder)
+    return {
+      all: all.length,
+      ...WORLD_CATEGORY_ORDER.reduce<Record<WorldCategory, number>>((counts, category) => {
+        counts[category] = all.filter((entry) => entry.category === category).length
+        return counts
+      }, { world: 0, location: 0, organization: 0, item: 0 }),
+    }
+  }, [liveProjectMemoryBundles, worldChapterOrder])
 
   const effectiveRelationshipScope = useMemo<RelationshipGraphScope>(() => {
     if (relationshipScope.mode === 'untilChapter') return { mode: 'untilChapter', chapterId: relationshipScope.chapterId || activeChapter.id }
@@ -8010,6 +8556,7 @@ function App() {
 
   const paletteCommands: PaletteCommand[] = [
     { id: 'settings', label: '打开设置', hint: '外观、AI、应用', run: () => setSettingsOpen(true) },
+    { id: 'writing-skills', label: '写作技能', hint: '导入 / 管理 AI 写作约束', run: () => { setPendingMotionEnabled(preferences.motionEnabled); setSettingsCategory('skills'); setClosingModal(null); setSettingsOpen(true) } },
     { id: 'export', label: '导出作品', hint: 'TXT / Markdown / DOCX / EPUB / PDF', run: () => setExportOpen(true) },
     { id: 'stats', label: '写作统计', shortcut: preferences.keymap.stats, run: openWritingStats },
     { id: 'compliance', label: '合规自查', hint: '本地扫描敏感词', shortcut: preferences.keymap.compliance, run: openCompliance },
@@ -8026,11 +8573,14 @@ function App() {
     { id: 'tts-stop', label: '停止朗读', run: stopTts },
     { id: 'memory-chapter', label: '故事记忆 · 当前章', run: () => { setAssistantOpen(true); setAssistantView('memory'); setMemoryScope('chapter') } },
     { id: 'memory-characters', label: '故事记忆 · 人物', run: () => { setAssistantOpen(true); setAssistantView('memory'); setMemoryScope('characters') } },
+    { id: 'memory-world', label: '故事记忆 · 世界观', run: () => { setAssistantOpen(true); setAssistantView('memory'); void loadProjectMemoryIndex('world') } },
+    { id: 'cold-start', label: '冷启动 · 导入旧稿并建库', run: openColdStart },
     { id: 'memory-timeline', label: '故事记忆 · 时间线', run: () => { setAssistantOpen(true); setAssistantView('memory'); setMemoryScope('timeline') } },
     { id: 'advisor', label: '打开创作顾问', run: () => { setAssistantOpen(true); setAssistantView('advisor') } },
     { id: 'outline-coverage', label: '检测大纲覆盖度', run: () => { setAssistantOpen(true); setAssistantView('advisor'); runOutlineCoverage() } },
     { id: 'review', label: '打开审稿', run: () => { setAssistantOpen(true); setAssistantView('review') } },
     { id: 'draft', label: '打开写作助手', run: () => { setAssistantOpen(true); setAssistantView('draft') } },
+    { id: 'chapter-pipeline', label: '整章流水线 · 生成初稿', run: () => { setAssistantOpen(true); setAssistantView('draft') } },
     { id: 'sidebar', label: '显示 / 隐藏章节目录', run: () => { void toggleSidebar() } },
     { id: 'reward', label: '支持作者', run: () => setRewardOpen(true) },
   ]
@@ -8566,6 +9116,7 @@ function App() {
                   <button className={memoryScope === 'project' ? 'active' : ''} onClick={() => void loadProjectMemoryIndex()}>全书资料</button>
                   <button className={memoryScope === 'timeline' ? 'active' : ''} onClick={() => void loadProjectMemoryIndex('timeline')}>时间线</button>
                   <button className={memoryScope === 'characters' ? 'active' : ''} onClick={() => void loadProjectMemoryIndex('characters')}>人物</button>
+                  <button className={memoryScope === 'world' ? 'active' : ''} onClick={() => void loadProjectMemoryIndex('world')}>世界观</button>
                   <button className={memoryScope === 'threads' ? 'active' : ''} onClick={() => void loadProjectMemoryIndex('threads')}>线索任务</button>
                   <button className={memoryScope === 'digests' ? 'active' : ''} onClick={() => void loadProjectMemoryIndex('digests')}>分层摘要</button>
                   <button className={memoryScope === 'consistency' ? 'active' : ''} onClick={() => void loadProjectMemoryIndex('consistency')}>一致性</button>
@@ -8670,14 +9221,21 @@ function App() {
                 </div>) : memoryScope === 'characters' ? (<>
                   <div className="project-memory-toolbar">
                     <input value={memorySearch} onChange={(event) => setMemorySearch(event.target.value)} placeholder="搜索人物、档案、关系或轨迹" onContextMenu={openInputContextMenu} />
-                    <span>{characterMemoryProfiles.length} 人</span>
+                    <button
+                      type="button"
+                      className={`memory-cast-toggle${chapterCastOnly ? ' active' : ''}`}
+                      aria-pressed={chapterCastOnly}
+                      title="只看当前章有已确认资料或首次出场的人物"
+                      onClick={() => setChapterCastOnly((current) => !current)}
+                    >本章出场 {chapterCast.length}</button>
+                    <span>{visibleCharacterProfiles.length} 人</span>
                   </div>
                   <div className="character-view-toggle" role="tablist" aria-label="人物视图切换">
                     <button role="tab" aria-selected={characterView === 'list'} className={characterView === 'list' ? 'active' : ''} onClick={() => setCharacterView('list')}>列表</button>
                     <button role="tab" aria-selected={characterView === 'graph'} className={characterView === 'graph' ? 'active' : ''} onClick={() => setCharacterView('graph')}>关系图</button>
                     <button role="tab" aria-selected={characterView === 'timeline'} className={characterView === 'timeline' ? 'active' : ''} onClick={() => setCharacterView('timeline')}>时间轴</button>
                   </div>
-                  {projectMemoryLoading ? <p className="memory-empty">正在汇总人物资料…</p> : characterMemoryProfiles.length === 0 ? <p className="memory-empty">还没有已确认的人物资料。分析并确认人物、人物状态或关系后，这里会形成可追溯的人物档案。</p> : characterView === 'graph' ? (
+                  {projectMemoryLoading ? <p className="memory-empty">正在汇总人物资料…</p> : visibleCharacterProfiles.length === 0 ? <p className="memory-empty">{chapterCastOnly ? '本章还没有已确认的出场人物资料。' : '还没有已确认的人物资料。分析并确认人物、人物状态或关系后，这里会形成可追溯的人物档案。'}</p> : characterView === 'graph' ? (
                     <RelationshipGraphView
                       profiles={allCharacterMemoryProfiles}
                       project={project}
@@ -8697,9 +9255,9 @@ function App() {
                   ) : selectedCharacterProfile && (
                     <div className="character-memory-workspace">
                       <aside className="character-directory" aria-label="人物列表">
-                        {characterMemoryProfiles.map((profile) => <button className={selectedCharacterProfile.id === profile.id ? 'active' : ''} key={profile.id} onClick={() => setSelectedCharacterProfileId(profile.id)}>
+                        {visibleCharacterProfiles.map((profile) => <button className={selectedCharacterProfile.id === profile.id ? 'active' : ''} key={profile.id} onClick={() => setSelectedCharacterProfileId(profile.id)}>
                           <strong>{profile.name}</strong>
-                          <small>{profile.aliases.length > 0 ? profile.aliases.slice(0, 2).join('、') : `${profile.evidenceCount} 条证据`}</small>
+                          <small>{profile.aliases.length > 0 ? profile.aliases.slice(0, 2).join('、') : `${profile.evidenceCount} 条证据`}{profile.firstSeenChapterId === activeChapter.id ? ' · 本章首现' : ''}</small>
                         </button>)}
                       </aside>
                       <section className="character-memory-detail">
@@ -8708,6 +9266,16 @@ function App() {
                           <span>{selectedCharacterProfile.evidenceCount} 条证据</span>
                         </header>
                         {selectedCharacterProfile.aliases.length > 0 && <p className="character-memory-aliases">别名：{selectedCharacterProfile.aliases.join('、')}</p>}
+                        {selectedCharacterAppearances.length > 0 && <div className="character-appearances" aria-label="出场章节">
+                          <span>出场</span>
+                          {selectedCharacterAppearances.slice(0, 6).map((appearance) => <button
+                            key={appearance.chapterId}
+                            className={appearance.chapterId === activeChapter.id ? 'active' : ''}
+                            title={appearance.isFirstAppearance ? '首次出场' : `${appearance.count} 条资料`}
+                            onClick={() => void openChapter(appearance.chapterId)}
+                          >{appearance.chapterTitle}</button>)}
+                          {selectedCharacterAppearances.length > 6 && <span>+{selectedCharacterAppearances.length - 6}</span>}
+                        </div>}
                         <nav className="character-detail-tabs" role="tablist" aria-label="人物资料分类">
                           {([['profile', '档案'], ['state', '状态'], ['relationships', '关系'], ['timeline', '轨迹']] as const).map(([section, label]) => <button role="tab" aria-selected={characterDetailSection === section} className={characterDetailSection === section ? 'active' : ''} key={section} onClick={() => setCharacterDetailSection(section)}>{label}</button>)}
                         </nav>
@@ -8729,15 +9297,54 @@ function App() {
                               <button onClick={() => void openAnswerCitation({ evidenceId: state.candidate.id, chapterId: state.candidate.chapterId, chapterTitle: chapter?.title ?? '未知章节', nodeId: state.candidate.evidenceNodeId, quote: state.candidate.evidenceQuote, claim: state.candidate.detail })}>查看原文</button>
                             </article>
                           }) : <p className="memory-inline-empty">尚未确认位置、伤势、持有物、阵营、情绪或当前目标等动态状态。</p>)}
-                          {characterDetailSection === 'relationships' && (selectedCharacterProfile.relationships.length > 0 ? selectedCharacterProfile.relationships.map((relationship) => {
-                            const chapter = project.chapters.find((item) => item.id === relationship.chapterId)
-                            return <article className="character-memory-entry" key={`${selectedCharacterProfile.id}-${relationship.candidate.id}`}>
-                              <div><span>{relationship.counterparts.length > 0 ? relationship.counterparts.join('、') : relationship.title}</span><small>{chapter?.title ?? '未知章节'}</small></div>
-                              <strong>{relationship.title}</strong>
-                              <p>{relationship.value}</p>
-                              <button onClick={() => void openAnswerCitation({ evidenceId: relationship.candidate.id, chapterId: relationship.candidate.chapterId, chapterTitle: chapter?.title ?? '未知章节', nodeId: relationship.candidate.evidenceNodeId, quote: relationship.candidate.evidenceQuote, claim: relationship.candidate.detail })}>查看原文</button>
-                            </article>
-                          }) : <p className="memory-inline-empty">还没有与其他人物关联的已确认关系资料。</p>)}
+                          {characterDetailSection === 'relationships' && (<>
+                            <div className="character-relation-toolbar">
+                              {relationshipDraft ? (
+                                <div className="character-relation-editor">
+                                  <WheelSelect ariaLabel="关系对象" value={relationshipDraft.counterpartProfileId} options={allCharacterMemoryProfiles.filter((profile) => profile.id !== selectedCharacterProfile.id).map((profile) => ({ value: profile.id, label: profile.name }))} onChange={(value) => setRelationshipDraft((current) => current ? { ...current, counterpartProfileId: value } : current)} />
+                                  <input value={relationshipDraft.title} placeholder="关系名称，例如 师徒 / 宿敌 / 兄妹" onContextMenu={openInputContextMenu} onChange={(event) => setRelationshipDraft((current) => current ? { ...current, title: event.target.value } : current)} />
+                                  <textarea value={relationshipDraft.detail} placeholder="这段关系的说明、起源或当前状态" onContextMenu={openInputContextMenu} onChange={(event) => setRelationshipDraft((current) => current ? { ...current, detail: event.target.value } : current)} />
+                                  <div className="character-relation-actions">
+                                    <button onClick={() => { setRelationshipDraft(null); setRelationshipMessage('') }}>取消</button>
+                                    <button className="accept" disabled={!relationshipDraft.counterpartProfileId || !relationshipDraft.title.trim() || !relationshipDraft.detail.trim()} onClick={() => void addCharacterRelationship()}>添加</button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <button className="character-relation-add" onClick={() => {
+                                  const counterpart = allCharacterMemoryProfiles.find((profile) => profile.id !== selectedCharacterProfile.id)
+                                  setRelationshipDraft({ counterpartProfileId: counterpart?.id ?? '', title: '', detail: '' })
+                                  setRelationshipMessage('')
+                                }}><Plus size={13} />新增关系</button>
+                              )}
+                            </div>
+                            {relationshipMessage && <p className="memory-message">{relationshipMessage}</p>}
+                            {selectedCharacterProfile.relationships.length > 0 ? selectedCharacterProfile.relationships.map((relationship) => {
+                              const chapter = project.chapters.find((item) => item.id === relationship.chapterId)
+                              const isAuthorManual = relationship.candidate.evidenceNodeId.startsWith('author-manual:')
+                              const editing = relationshipEditingId === relationship.candidate.id
+                              return <article className="character-memory-entry" key={`${selectedCharacterProfile.id}-${relationship.candidate.id}`}>
+                                <div><span>{relationship.counterparts.length > 0 ? relationship.counterparts.join('、') : relationship.title}</span><small>{chapter?.title ?? '未知章节'}</small></div>
+                                {editing && relationshipEditDraft ? (
+                                  <div className="character-relation-editor">
+                                    <input value={relationshipEditDraft.title} placeholder="关系名称" onContextMenu={openInputContextMenu} onChange={(event) => setRelationshipEditDraft((current) => current ? { ...current, title: event.target.value } : current)} />
+                                    <textarea value={relationshipEditDraft.detail} placeholder="关系说明" onContextMenu={openInputContextMenu} onChange={(event) => setRelationshipEditDraft((current) => current ? { ...current, detail: event.target.value } : current)} />
+                                    <div className="character-relation-actions">
+                                      <button onClick={() => { setRelationshipEditingId(null); setRelationshipEditDraft(null) }}>取消</button>
+                                      <button className="accept" disabled={!relationshipEditDraft.title.trim() || !relationshipEditDraft.detail.trim()} onClick={() => void saveCharacterRelationship(relationship.candidate)}>保存</button>
+                                    </div>
+                                  </div>
+                                ) : (<>
+                                  <strong>{relationship.title}</strong>
+                                  <p>{relationship.value}</p>
+                                  <div className="character-relation-actions">
+                                    {!isAuthorManual && <button onClick={() => void openAnswerCitation({ evidenceId: relationship.candidate.id, chapterId: relationship.candidate.chapterId, chapterTitle: chapter?.title ?? '未知章节', nodeId: relationship.candidate.evidenceNodeId, quote: relationship.candidate.evidenceQuote, claim: relationship.candidate.detail })}>查看原文</button>}
+                                    <button onClick={() => { setRelationshipEditingId(relationship.candidate.id); setRelationshipEditDraft({ title: relationship.title, detail: relationship.value }) }}>编辑</button>
+                                    <button className="reject" onClick={() => void removeCharacterRelationship(relationship.candidate)}>移除</button>
+                                  </div>
+                                </>)}
+                              </article>
+                            }) : <p className="memory-inline-empty">还没有与其他人物关联的已确认关系资料，可以点「新增关系」手动补充。</p>}
+                          </>)}
                           {characterDetailSection === 'timeline' && (selectedCharacterProfile.timeline.length > 0 ? selectedCharacterProfile.timeline.map((state) => {
                             const chapter = project.chapters.find((item) => item.id === state.chapterId)
                             return <article className="character-memory-entry character-timeline-entry" key={`${selectedCharacterProfile.id}-timeline-${state.candidate.id}`}>
@@ -8750,6 +9357,53 @@ function App() {
                       </section>
                     </div>
                   )}
+</>) : memoryScope === 'world' ? (<>
+                  <div className="project-memory-toolbar">
+                    <input value={memorySearch} onChange={(event) => setMemorySearch(event.target.value)} placeholder="搜索世界规则、地点、组织或物品" onContextMenu={openInputContextMenu} />
+                    <span>{worldEntries.length} 条</span>
+                  </div>
+                  <div className="memory-scope-tabs world-category-tabs" role="tablist" aria-label="设定分类">
+                    <button role="tab" aria-selected={worldCategory === 'all'} className={worldCategory === 'all' ? 'active' : ''} onClick={() => setWorldCategory('all')}>全部<span>{worldCategoryCounts.all}</span></button>
+                    {WORLD_CATEGORY_ORDER.map((category) => <button role="tab" aria-selected={worldCategory === category} key={category} className={worldCategory === category ? 'active' : ''} onClick={() => setWorldCategory(category)}>{WORLD_CATEGORY_LABELS[category]}<span>{worldCategoryCounts[category]}</span></button>)}
+                  </div>
+                  {projectMemoryLoading ? <p className="memory-empty">正在汇总设定资料…</p> : (
+                    worldDraft
+                      ? <div className="world-entry-editor">
+                          <input value={worldDraft.title} placeholder="名称" onContextMenu={openInputContextMenu} onChange={(event) => setWorldDraft({ ...worldDraft, title: event.target.value })} />
+                          <WheelSelect ariaLabel="设定分类" value={worldDraft.category} options={WORLD_CATEGORY_ORDER.map((category) => ({ value: category, label: WORLD_CATEGORY_LABELS[category] }))} onChange={(value) => setWorldDraft((current) => current ? { ...current, category: value as WorldCategory } : current)} />
+                          <textarea value={worldDraft.detail} placeholder="规则内容、地点位置、组织构成或物品用途" onContextMenu={openInputContextMenu} onChange={(event) => setWorldDraft({ ...worldDraft, detail: event.target.value })} />
+                          <div className="world-editor-actions">
+                            <button onClick={() => setWorldDraft(null)}>取消</button>
+                            <button className="accept" disabled={!worldDraft.title.trim() || !worldDraft.detail.trim()} onClick={() => void addWorldEntry()}>添加</button>
+                          </div>
+                        </div>
+                      : <div className="world-toolbar"><button onClick={() => { setWorldDraft({ title: '', category: 'world', detail: '' }); setWorldMessage('') }}><Plus size={14} />新增设定</button></div>
+                  )}
+                  {worldMessage && <p className="memory-message">{worldMessage}</p>}
+                  <div className="world-entry-list">
+                    {worldEntries.length === 0 && <p className="memory-empty">还没有世界观设定。分析并确认世界、地点、组织或物品资料后，这里会形成设定库，也可以直接「新增设定」。</p>}
+                    {worldEntries.map((entry) => <article className={`world-entry${entry.stale ? ' is-stale' : ''}`} key={entry.key}>
+                      <header>
+                        <div><span>{WORLD_CATEGORY_LABELS[entry.category]}</span><strong>{entry.title}</strong>{entry.stale && <small>待复核</small>}</div>
+                        <small>{project.chapters.find((chapter) => chapter.id === entry.chapterId)?.title ?? '未知章节'}{entry.history.length > 1 ? ` · ${entry.history.length} 处来源` : ''}</small>
+                      </header>
+                      {worldEditingKey === entry.key && worldEditDraft ? (
+                        <div className="world-entry-editor">
+                          <input value={worldEditDraft.title} placeholder="名称" onContextMenu={openInputContextMenu} onChange={(event) => setWorldEditDraft({ ...worldEditDraft, title: event.target.value })} />
+                          <textarea value={worldEditDraft.detail} placeholder="内容" onContextMenu={openInputContextMenu} onChange={(event) => setWorldEditDraft({ ...worldEditDraft, detail: event.target.value })} />
+                          <div className="world-editor-actions">
+                            <button onClick={() => { setWorldEditingKey(null); setWorldEditDraft(null) }}>取消</button>
+                            <button className="accept" disabled={!worldEditDraft.title.trim() || !worldEditDraft.detail.trim()} onClick={() => void saveWorldEntryEdit(entry)}>保存</button>
+                          </div>
+                        </div>
+                      ) : <p>{entry.detail}</p>}
+                      <footer>
+                        {!entry.candidate.evidenceNodeId.startsWith('author-manual:') && <button onClick={() => void openAnswerCitation({ evidenceId: entry.candidate.id, chapterId: entry.candidate.chapterId, chapterTitle: project.chapters.find((chapter) => chapter.id === entry.candidate.chapterId)?.title ?? '未知章节', nodeId: entry.candidate.evidenceNodeId, quote: entry.candidate.evidenceQuote, claim: entry.candidate.detail })}>查看原文</button>}
+                        <button onClick={() => { setWorldEditingKey(entry.key); setWorldEditDraft({ title: entry.title, detail: entry.detail }) }}>编辑</button>
+                        <button className="reject" onClick={() => void removeWorldEntry(entry)}>移除</button>
+                      </footer>
+                    </article>)}
+                  </div>
                 </>) : memoryScope === 'threads' ? (<>
                   <div className="project-memory-toolbar">
                     <input value={memorySearch} onChange={(event) => setMemorySearch(event.target.value)} placeholder="搜索伏笔、任务、秘密或剧情线" onContextMenu={openInputContextMenu} />
@@ -9054,6 +9708,21 @@ function App() {
                 {draftMessage && <p className="draft-message">{draftMessage}</p>}
                 {!aiApiKey.trim() && <div className="memory-config-notice"><span>配置 AI 服务后才能生成候选文本。</span><button onClick={() => { setPendingMotionEnabled(preferences.motionEnabled); setSettingsCategory('ai'); setClosingModal(null); setSettingsOpen(true) }}>AI 服务设置</button></div>}
                 <div className="draft-scroll-content">
+                  <section className="draft-pipeline">
+                    <header>
+                      <div><strong>整章流水线</strong><small>大纲 → 分场 → 逐场成稿 → 候选稿</small></div>
+                      <span>{pipelineBusy ? '生成中…' : '一次跑完整章'}</span>
+                    </header>
+                    <div className="draft-pipeline-controls">
+                      <label><span>场次</span>
+                        <WheelSelect ariaLabel="场次数量" value={String(pipelineBeatCount)} options={[2, 3, 4, 5, 6].map((count) => ({ value: String(count), label: `${count} 场` }))} onChange={(value) => setPipelineBeatCount(Number(value))} />
+                      </label>
+                      <label><span>目标字数</span><input type="number" min="600" max="8000" step="100" value={pipelineTargetWords} onChange={(event) => setPipelineTargetWords(Math.max(600, Math.min(8000, Number(event.target.value) || 600)))} /></label>
+                      <button className="draft-generate" disabled={!aiApiKey.trim()} onClick={() => void runChapterDraftPipeline()}>{pipelineBusy ? '停止' : '生成整章初稿'}</button>
+                    </div>
+                    {pipelineMessage && <p className="draft-pipeline-message">{pipelineMessage}</p>}
+                    {pipelineBeats.length > 0 && <ol className="draft-pipeline-beats">{pipelineBeats.map((beat) => <li key={beat.title}><strong>{beat.title}</strong><span>{beat.goal}</span></li>)}</ol>}
+                  </section>
                   <section className="draft-task-form">
                     <div className="draft-anchor-preview"><span>{draftTarget.text ? '当前选区' : '当前光标'}</span><p>{draftTarget.text || `将在第 ${cursorPosition.paragraph} 段附近插入候选文本`}</p></div>
                     <label><span>目标长度</span><input type="number" min="50" max="3000" step="50" value={draftTargetLength} onChange={(event) => setDraftTargetLength(Math.max(50, Math.min(3000, Number(event.target.value) || 50)))} /></label>
@@ -9064,14 +9733,14 @@ function App() {
                     <label><span>暂时隐瞒</span><textarea value={draftWithhold} placeholder="这一场先不让读者知道什么" onChange={(event) => setDraftWithhold(event.target.value)} /></label>
                     <label><span>表达要求</span><textarea value={draftStyleInstruction} placeholder="例如减少解释，多用动作推进" onChange={(event) => setDraftStyleInstruction(event.target.value)} /></label>
                     <label className="draft-fact-toggle"><span><strong>不可新增正典事实</strong><small>新增内容仍会列入校验</small></span><span className="switch-control"><input type="checkbox" checked={draftNoNewFacts} onChange={(event) => setDraftNoNewFacts(event.target.checked)} /><span className="switch-track" aria-hidden="true"><span /></span></span></label>
-                    <p className="style-profile-notice">生成时会自动遵守“去 AI 腔写作契约”，并按本书的文风禁区做本地检查；结果会标在候选卡片里。</p>
+                    <p className="style-profile-notice">生成时会自动遵守“去 AI 腔写作契约”，并按本书的文风禁区做本地检查；结果会标在候选卡片里。{writingSkillCount > 0 ? ` 已启用 ${writingSkillCount} 个写作技能，会一并作为硬性约束发送。` : ' 可在设置 → 写作技能里导入 Markdown 技能约束写法。'}</p>
                     <button className="draft-generate" onClick={() => void runDraftGeneration()}><Sparkles size={14} />{draftBusy ? '停止生成' : '生成候选方案'}</button>
                   </section>
                   <div className="draft-candidate-list">
                     {draftCompareIds.length > 0 && <div className="draft-compare-toolbar"><span>已选 {draftCompareIds.length}/2 个方案</span><button onClick={() => setDraftCompareIds([])}>清除</button>{draftCompareIds.length === 2 && <button className="compare" onClick={() => setDraftComparisonOpen(true)}><Eye size={13} />对比方案</button>}</div>}
                     {draftCandidates.length === 0 && <p className="memory-empty">候选文本不会自动进入正文。生成后先比较方案和校验结果。</p>}
                     {draftCandidates.slice(0, 12).map((candidate) => <article className={`draft-candidate ${candidate.status}`} key={candidate.id}>
-                      <header><div><span>{draftModeLabel(candidate)}</span><strong>{candidate.title}</strong></div><small>{candidate.status === 'accepted' ? '已接受' : candidate.status === 'rejected' ? '已拒绝' : '待决定'}</small></header>
+                      <header><div><span>{draftModeLabel(candidate)}</span>{agentDraftTask(candidate).reviewIssueId ? <span className="draft-review-link">审稿改写</span> : null}<strong>{candidate.title}</strong></div><small>{candidate.status === 'accepted' ? '已接受' : candidate.status === 'rejected' ? '已拒绝' : '待决定'}</small></header>
                       {candidate.mode === 'rewrite' && candidate.sourceText ? <div className="draft-version-comparison">
                         <section><span>原选区</span><p>{candidate.sourceText}</p></section>
                         <section><span>候选改写</span><p>{candidate.text}</p></section>
@@ -9123,7 +9792,7 @@ function App() {
                     {issue.suggestion && <div className="review-suggestion"><strong>建议</strong>{issue.suggestion}</div>}
                     {issue.evidence.length > 0 && <div className="review-evidence"><strong>原文证据</strong>{issue.evidence.map((evidence, index) => <button key={`${evidence.chapterId}-${evidence.nodeId}-${index}`} onClick={() => void openAnswerCitation({ evidenceId: `${issue.id}-${index}`, chapterId: evidence.chapterId, chapterTitle: evidence.chapterTitle, nodeId: evidence.nodeId, quote: evidence.quote, claim: issue.detail })}><span>{evidence.chapterTitle}</span><q>{evidence.quote}</q></button>)}</div>}
                     <footer>
-                      {issue.category === 'prose' && issue.evidence.length > 0 && <button className="rewrite" onClick={() => void rewriteReviewIssue(issue)}>按建议改写</button>}
+                      {issue.evidence.length > 0 && <button className="rewrite" onClick={() => void rewriteReviewIssue(issue)}>按建议改写</button>}
                       {issue.status === 'open' ? <><button onClick={() => void updateReviewIssueStatus(issue, 'dismissed')}>忽略</button><button onClick={() => void updateReviewIssueStatus(issue, 'confirmed')}>确认问题</button><button className="resolve" onClick={() => void updateReviewIssueStatus(issue, 'resolved')}>已处理</button></> : <button onClick={() => void updateReviewIssueStatus(issue, 'open')}>重新打开</button>}
                     </footer>
                   </article>)}
@@ -9611,6 +10280,7 @@ function App() {
             </div>
             {!projectTrashView && <footer>
               <button className="new-project" disabled={projectSwitchingId !== null || importProgress?.phase === 'running'} onClick={openProjectImportDialog}><Import size={17} />导入作品</button>
+              <button className="new-project" disabled={projectSwitchingId !== null || importProgress?.phase === 'running'} onClick={() => { setLibraryOpen(false); openColdStart() }}><Sparkles size={17} />旧稿建库</button>
               <button className="new-project" disabled={projectSwitchingId !== null || importProgress?.phase === 'running'} onClick={openNewProjectDialog}><Plus size={17} />新建作品</button>
             </footer>}
           </section>
@@ -9716,6 +10386,82 @@ function App() {
                 </dl>
                 <footer><button onClick={() => { setDraftComparisonOpen(false); void showDraftPreview(candidate) }}><Eye size={13} />正文预览</button><button className="accept" onClick={() => { setDraftComparisonOpen(false); void acceptDraftCandidate(candidate) }}>选择并写入</button></footer>
               </article>)}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {coldStartOpen && (
+        <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !coldStartBusy) setColdStartOpen(false) }}>
+          <section className="cold-start-modal" role="dialog" aria-modal="true" aria-label="冷启动：导入旧稿并建库">
+            <header>
+              <div><Sparkles size={18} /><strong>冷启动：把旧稿变成可用的设定库</strong></div>
+              <button className="icon-button" title="关闭" disabled={coldStartBusy} onClick={() => setColdStartOpen(false)}><X size={17} /></button>
+            </header>
+            <nav className="cold-start-steps">
+              {([[1, '导入正文'], [2, '批量抽取'], [3, '确认资料'], [4, '完成']] as const).map(([step, label]) => <span className={coldStartStep === step ? 'active' : coldStartStep > step ? 'done' : ''} key={step}>{step}. {label}</span>)}
+            </nav>
+            {coldStartMessage && <p className="cold-start-message">{coldStartMessage}</p>}
+            {coldStartProgress && <p className="cold-start-progress">{coldStartProgress}</p>}
+            <div className="cold-start-body">
+              {coldStartStep === 1 && (<>
+                <div className="cold-start-row">
+                  <label><span>作品 / 来源标题</span><input value={coldStartSourceTitle} onContextMenu={openInputContextMenu} onChange={(event) => setColdStartSourceTitle(event.target.value)} /></label>
+                  <button disabled={coldStartBusy} onClick={() => coldStartInput.current?.click()}>选择 txt / md 文件</button>
+                  <input ref={coldStartInput} type="file" accept=".txt,.md,text/plain" hidden onChange={(event) => { void coldStartReadFile(event.target.files?.[0] ?? null); event.target.value = '' }} />
+                </div>
+                <textarea className="cold-start-textarea" value={coldStartText} placeholder="把已有正文粘贴到这里，或在上方选择 txt / md 文件。支持「第一章」「第1章」等标题自动分章。" onContextMenu={openInputContextMenu} onChange={(event) => { setColdStartText(event.target.value); setColdStartSections([]) }} />
+                <div className="cold-start-actions">
+                  <button disabled={coldStartBusy} onClick={() => coldStartPreviewSections('explicit')}>按章标题拆分</button>
+                  <button disabled={coldStartBusy} onClick={() => coldStartPreviewSections('single')}>整篇作为一章</button>
+                  <button className="accept" disabled={coldStartBusy || !coldStartSections.length} onClick={() => void coldStartImportSections()}>导入{coldStartSections.length ? ` ${coldStartSections.length}` : ''} 章</button>
+                  <button disabled={coldStartBusy} onClick={() => { setColdStartStep(2); setColdStartMessage(`当前作品已有 ${project.chapters.filter((chapter) => chapter.plainText.trim()).length} 章正文，可直接开始抽取`) }}>已有正文，直接抽取</button>
+                </div>
+                {coldStartSections.length > 0 && <div className="cold-start-preview">
+                  {coldStartSections.map((section, index) => <div key={`${section.title}-${index}`}><span>{index + 1}</span><strong>{section.title || '未命名章节'}</strong><small>{section.lines.join('').length} 字</small></div>)}
+                </div>}
+              </>)}
+              {coldStartStep === 2 && (<>
+                <p className="cold-start-hint">将对当前作品的全部章节逐章抽取人物、关系、状态、设定和伏笔，结果先进入「待确认」。这一步会消耗较多 AI 调用。</p>
+                <div className="cold-start-actions">
+                  <button className="accept" disabled={coldStartBusy} onClick={() => void coldStartRunAnalysis()}>开始批量抽取</button>
+                  <button disabled={coldStartBusy} onClick={() => void coldStartBuildReport()}>跳过，直接看结果</button>
+                </div>
+              </>)}
+              {coldStartStep === 3 && (<>
+                <div className="cold-start-actions">
+                  <button disabled={coldStartBusy} onClick={() => setColdStartSelected(Object.fromEntries(coldStartCandidates.map((candidate) => [candidate.id, true])))}>全选</button>
+                  <button disabled={coldStartBusy} onClick={() => setColdStartSelected({})}>清空</button>
+                  <button className="accept" disabled={coldStartBusy} onClick={() => void coldStartApplyDecisions('confirmed')}>确认选中</button>
+                  <button className="reject" disabled={coldStartBusy} onClick={() => void coldStartApplyDecisions('rejected')}>否决选中</button>
+                </div>
+                <div className="cold-start-candidates">
+                  {coldStartCandidates.length === 0 && <p className="memory-empty">没有待确认资料。</p>}
+                  {coldStartCandidates.map((candidate) => <label className={`cold-start-candidate${coldStartSelected[candidate.id] ? ' is-selected' : ''}`} key={candidate.id}>
+                    <input type="checkbox" checked={Boolean(coldStartSelected[candidate.id])} onChange={(event) => setColdStartSelected((current) => ({ ...current, [candidate.id]: event.target.checked }))} />
+                    <div>
+                      <div><span>{MEMORY_KIND_LABELS[candidate.kind]}</span><strong>{candidate.title}</strong><small>{project.chapters.find((chapter) => chapter.id === candidate.chapterId)?.title ?? '未知章节'} · 置信度 {Math.round(candidate.confidence * 100)}%</small></div>
+                      <p>{candidate.detail}</p>
+                    </div>
+                  </label>)}
+                </div>
+              </>)}
+              {coldStartStep === 4 && coldStartReport && (<>
+                <div className="cold-start-report">
+                  <div><strong>{coldStartReport.chapters}</strong><span>章节</span></div>
+                  <div><strong>{coldStartReport.confirmed}</strong><span>已确认资料</span></div>
+                  <div><strong>{coldStartReport.characters}</strong><span>人物</span></div>
+                  <div><strong>{coldStartReport.relationships}</strong><span>关系</span></div>
+                  <div><strong>{coldStartReport.world}</strong><span>世界观条目</span></div>
+                  <div><strong>{coldStartReport.threads}</strong><span>线索任务</span></div>
+                </div>
+                <p className="cold-start-hint">设定库已经建好。之后分析新章节时，会自动与这些资料对照。</p>
+                <div className="cold-start-actions">
+                  <button className="accept" onClick={() => { setColdStartOpen(false); setAssistantView('memory'); void loadProjectMemoryIndex('characters') }}>查看人物</button>
+                  <button onClick={() => { setColdStartOpen(false); setAssistantView('memory'); void loadProjectMemoryIndex('world') }}>查看世界观</button>
+                  <button onClick={() => setColdStartOpen(false)}>关闭</button>
+                </div>
+              </>)}
             </div>
           </section>
         </div>
@@ -10087,7 +10833,7 @@ function App() {
               <button className="icon-button" onClick={() => void closeModal('settings')} title="关闭设置"><X size={18} /></button>
             </header>
             <nav className="settings-categories" role="tablist" aria-label="设置分类">
-              {([['appearance', '排版外观'], ['focus', '专注写作'], ['ai', 'AI 服务'], ['application', '应用']] as const).map(([category, label]) => (
+              {([['appearance', '排版外观'], ['focus', '专注写作'], ['ai', 'AI 服务'], ['skills', '写作技能'], ['application', '应用']] as const).map(([category, label]) => (
                 <button
                   key={category}
                   className={settingsCategory === category ? 'active' : ''}
@@ -10560,6 +11306,7 @@ function App() {
                   <p className="ai-data-notice">启用 AI 功能后，只有执行具体任务所需的作品片段才会发送到 {providerLabel(aiSettings.providerId)}。开启“助手操作权限”后，助手会先给出操作确认卡，确认后才修改作品；每次正文修改前都会自动保存版本。</p>
                 </div>
               )}
+              {settingsCategory === 'skills' && <WritingSkillsSettings />}
               {settingsCategory === 'application' && (
               <>
                 <div className="setting-row">
